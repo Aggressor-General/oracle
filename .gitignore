@@ -1,0 +1,43 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment
+.env
+.env.local
+
+# Data (never commit raw data)
+data/raw/
+data/processed/
+*.parquet
+*.csv
+*.xlsx
+!tests/fixtures/*.csv
+
+# Models
+models/artifacts/
+*.pkl
+*.joblib
+mlruns/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Notebooks (allow but clear outputs first)
+notebooks/**/*.ipynb_checkpoints
+
+# Logs
+*.log
+logs/
