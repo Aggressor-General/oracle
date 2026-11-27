@@ -1,8 +1,15 @@
-﻿[project]
+[project]
 name = "oracle"
 version = "0.1.0"
 description = "Cross-Domain Event Prediction Engine"
 requires-python = ">=3.12"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*", "models*", "data*", "backtest*"]
 
 [tool.ruff]
 line-length = 100
@@ -16,5 +23,6 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+pythonpath = ["."]
 asyncio_mode = "auto"
 addopts = "-v --strict-markers"
