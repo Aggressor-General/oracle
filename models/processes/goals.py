@@ -52,6 +52,7 @@ class GoalsProcess(EventProcess):
 
     def __init__(self, *, n_samples: int = 10_000) -> None:
         self._n_samples = n_samples
+        self._init_kwargs = {"n_samples": n_samples}
         self._model: DixonColesModel | None = None
         self._team_to_id: dict[str, int] = {}
         self._max_training_date: pd.Timestamp | None = None
