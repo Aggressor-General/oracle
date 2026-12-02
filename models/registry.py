@@ -12,18 +12,18 @@ makes them load-bearing: a candidate model becomes the champion ONLY if it
 beats the current champion by a configurable margin on Brier, AND its ECE
 stays under the calibration ceiling.
 
-The registry stores every model that has ever been registered (whether
-promoted or rejected), with its full backtest report, training-data hash,
-and creation timestamp. That gives us a complete audit trail: when a
-prediction is wrong, we can ask "which model made it, when was it trained,
-what did its backtest say?"
+Bootstrap exception: when no champion exists, the first-ever model is
+promoted unconditionally. A system with no champion cannot serve predictions
+at all; a bootstrapped champion with a caveat in the audit trail is strictly
+better than no predictions. The reason string always records whether the
+bootstrap was within the ECE ceiling or forced past it.
 
 Storage layout
 --------------
 <registry_root>/
   index.json          # list of ModelArtifact metadata, one per registered model
   artifacts/
-    <version>.pkl     # pickled (process_class, constructor_kwargs, fitted_state)
+    <version>.pkl     # pickled fitted EventProcess
 
 The index is the source of truth. Artifacts are loaded lazily by
 `ModelRegistry.load()` so the registry stays fast even with hundreds of
@@ -68,15 +68,15 @@ class ModelArtifact:
     fitted weights.
     """
 
-    version: str                           # sha256 of (class_name, kwargs, data_hash)
-    model_name: str                        # e.g., "GoalsProcess"
-    created_at: str                        # ISO-8601 UTC
-    training_data_hash: str                # sha256 of training DataFrame
+    version: str
+    model_name: str
+    created_at: str
+    training_data_hash: str
     training_rows: int
-    training_date_range: tuple[str, str]   # (min_date, max_date) in ISO
-    backtest_report: dict[str, dict[str, float]]  # {model:{...}, baseline:{...}, delta:{...}}
+    training_date_range: tuple[str, str]
+    backtest_report: dict[str, dict[str, float]]
     promoted: bool
-    promotion_reason: str                  # "initial champion" / "beat champion: ..." / "rejected: ..."
+    promotion_reason: str
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -116,12 +116,12 @@ class ModelRegistry:
     ) -> ModelArtifact:
         """Persist a fitted process and its backtest report. Returns the artifact."""
         data_hash = _hash_dataframe(training_data)
-        version = _hash_version(process.__class__.__name__, getattr(process, "_init_kwargs", {}), data_hash)
+        version = _hash_version(
+            process.__class__.__name__,
+            getattr(process, "_init_kwargs", {}),
+            data_hash,
+        )
 
-        # If this version already exists, don't overwrite — the same data
-        # and class should produce identical results. Re-registering should
-        # only happen if we've changed the RNG seed, which is a metadata
-        # change, not a new model.
         existing = self._find_in_index(version)
         if existing is not None:
             return self._artifact_from_dict(existing)
@@ -142,8 +142,6 @@ class ModelRegistry:
             metadata=metadata or {},
         )
 
-        # Pickle the fitted model. We store (class_path, init_kwargs, state) so
-        # it can be reconstructed and re-fitted on new data later if needed.
         artifact_path = self.artifacts_dir / f"{version}.pkl"
         with artifact_path.open("wb") as f:
             pickle.dump(process, f)
@@ -192,8 +190,6 @@ class ModelRegistry:
             return json.load(f)
 
     def _write_index(self, data: dict) -> None:
-        # Write atomically: write to .tmp, then rename. Prevents corruption if
-        # the process dies mid-write.
         tmp = self.index_path.with_suffix(".json.tmp")
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True)
@@ -208,7 +204,6 @@ class ModelRegistry:
 
     @staticmethod
     def _artifact_from_dict(entry: dict) -> ModelArtifact:
-        # tuple fields need explicit conversion — JSON stores them as lists
         entry = dict(entry)
         entry["training_date_range"] = tuple(entry["training_date_range"])
         return ModelArtifact(**entry)
@@ -223,20 +218,21 @@ class PromotionGate:
     """
     Decision rule for promoting a candidate model.
 
-    A candidate is promoted if:
-        1. There is no current champion (first ever model), OR
-        2. The candidate's Brier score is at least `min_improvement` LOWER
-           than the champion's, AND the candidate's ECE <= `max_ece`.
+    Bootstrap exception: when no champion exists, the candidate is promoted
+    unconditionally. The reason string records whether the bootstrap was
+    within the ECE ceiling or forced past it.
 
-    ECE is a hard ceiling, not a competitive metric. A model with better
-    Brier but worse calibration (ECE > max_ece) is rejected — calibration
-    is a safety property, not a leaderboard.
+    Otherwise, the candidate is promoted only if:
+        - Its ECE <= max_ece (hard calibration ceiling), AND
+        - Its Brier is at least min_improvement lower than the champion's.
+
+    ECE is a safety property, not a leaderboard metric.
     """
 
     min_improvement: float = DEFAULT_MIN_IMPROVEMENT
     max_ece: float = DEFAULT_MAX_ECE
 
-        def decide(
+    def decide(
         self,
         candidate_report: dict[str, dict[str, float]],
         champion: ModelArtifact | None,
@@ -245,8 +241,7 @@ class PromotionGate:
         cand = candidate_report["model"]
 
         # Bootstrap: first-ever model. Promote unconditionally, but flag the
-        # gate result in the reason so the audit trail is honest. A system
-        # with no champion is worse than a system with a bootstrapped one.
+        # gate result in the reason so the audit trail is honest.
         if champion is None:
             if cand["ece"] > self.max_ece:
                 return True, (
@@ -285,6 +280,8 @@ class PromotionGate:
             f"rejected: Brier improvement {(-brier_delta):.4f} is below "
             f"min_improvement {self.min_improvement:.4f} — within noise band"
         )
+
+
 # ---------------------------------------------------------------------------
 # One-call workflow
 # ---------------------------------------------------------------------------
@@ -304,18 +301,6 @@ def evaluate_and_promote(
 ) -> ModelArtifact:
     """
     Fit, backtest, decide, register. One call.
-
-    Steps:
-        1. Fit a training snapshot on data strictly before test_start
-           (used for the artifact that gets registered — not for evaluation).
-        2. Run walk_forward on the full historical data to get out-of-sample
-           predictions.
-        3. Run baseline_predictions for the same window.
-        4. backtest_report to get model-vs-baseline metrics.
-        5. Apply PromotionGate against the current champion.
-        6. Register the artifact. Champion only if gate approved.
-
-    Returns the registered ModelArtifact (whether promoted or rejected).
     """
     gate = gate or PromotionGate()
 
@@ -323,8 +308,6 @@ def evaluate_and_promote(
     historical["date"] = pd.to_datetime(historical["date"])
     training_snapshot = historical[historical["date"] < pd.Timestamp(test_start)]
 
-    # Fit the artifact on the training snapshot. The walk_forward run below
-    # fits its own models per window — this fit is the persisted artifact.
     process.fit(training_snapshot)
 
     model_df = walk_forward(
@@ -347,7 +330,7 @@ def evaluate_and_promote(
     champion = registry.current_champion()
     should_promote, reason = gate.decide(report, champion)
 
-    artifact = registry.register(
+    return registry.register(
         process,
         training_data=training_snapshot,
         backtest=report,
@@ -356,8 +339,6 @@ def evaluate_and_promote(
         metadata=metadata,
     )
 
-    return artifact
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -365,9 +346,10 @@ def evaluate_and_promote(
 
 def _hash_dataframe(df: pd.DataFrame) -> str:
     """Content hash of a DataFrame — stable across runs, sensitive to order."""
-    # Use a canonical serialization: sorted columns, sorted by all columns.
     canonical = df.sort_values(by=list(df.columns)).reset_index(drop=True)
-    return hashlib.sha256(pd.util.hash_pandas_object(canonical, index=True).values.tobytes()).hexdigest()
+    return hashlib.sha256(
+        pd.util.hash_pandas_object(canonical, index=True).values.tobytes()
+    ).hexdigest()
 
 
 def _hash_version(class_name: str, kwargs: dict, data_hash: str) -> str:
