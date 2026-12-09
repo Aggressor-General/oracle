@@ -40,3 +40,6 @@ jobs:
 
       - name: Smoke test — model registry
         run: python scripts/smoke_registry.py
+      
+      - name: Smoke test — corners process
+        run: python scripts/smoke_corners.py
